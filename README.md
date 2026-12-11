@@ -8,6 +8,8 @@ dependencies outside the Python standard library, no build step.
 
 ![postplan calendar](screenshot.png)
 
+![a day, with the image to attach](screenshot-dialog.png)
+
 ## Why this exists
 
 Every open-source tool in this space is a **scheduler**: Postiz, Mixpost, OpenPost,
@@ -95,3 +97,23 @@ Mixpost are good and this is not them. This is a shelf, not a robot.
 ## Licence
 
 MIT.
+
+## Images
+
+A post can carry an image, and the day view gives you **Copy image** next to
+**Copy text** — so the card and the words go to the clipboard separately and you
+paste both into the composer. `paste` an image into X needs the PNG on the
+clipboard, which `navigator.clipboard.write` handles in Chrome/Brave; if the
+browser refuses, the button opens the file instead of failing silently.
+
+Attach one from the CLI:
+
+```bash
+python3 app.py attach-image --date today --path ~/Documents/project/cards/latest.png
+```
+
+The file is **copied into `media/`** rather than referenced. A calendar that
+points at a path inside another project breaks when that project moves — and on
+macOS a background service cannot read `~/Documents` at all (TCC), so a referenced
+path works when you run the app from a terminal and fails the moment it runs as a
+launchd agent.

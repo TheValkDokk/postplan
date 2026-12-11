@@ -31,6 +31,7 @@ from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("POSTPLAN_DB", os.path.join(HERE, "postplan.db"))
+MEDIA_DIR = os.environ.get("POSTPLAN_MEDIA", os.path.join(HERE, "media"))
 
 PLATFORMS = ["x", "linkedin", "reddit", "mastodon", "bluesky", "blog", "email", "other"]
 STATUSES = ["draft", "ready", "posted", "skipped"]
@@ -42,6 +43,7 @@ CREATE TABLE IF NOT EXISTS posts (
   platform   TEXT NOT NULL DEFAULT 'x',
   status     TEXT NOT NULL DEFAULT 'draft',
   body       TEXT NOT NULL,              -- the text you copy
+  image      TEXT,                       -- optional absolute path to a PNG to attach
   reply_link TEXT,                       -- link to post in the first reply, if any
   notes      TEXT,
   fingerprint TEXT UNIQUE,               -- dedupe key, so an importer can re-run
@@ -58,6 +60,10 @@ def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
+    # Older databases predate the image column; add it in place.
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(posts)")}
+    if "image" not in cols:
+        conn.execute("ALTER TABLE posts ADD COLUMN image TEXT")
     if fresh:
         conn.commit()
     return conn
@@ -77,7 +83,45 @@ def normalise_day(value: str) -> str:
     raise SystemExit(f"not a date: {value!r} (want YYYY-MM-DD, today, tomorrow)")
 
 
-def add_post(conn, day, platform, body, reply_link=None, notes=None, status="draft") -> int:
+def store_image(source: str) -> str:
+    """Copy an image into the app's own media dir and return the stored name.
+
+    The image is copied rather than referenced: a calendar that points at a path
+    inside another project breaks when that project moves, and a service reading
+    ~/Documents is blocked outright by macOS TCC (the server runs as launchd, not
+    as the app that owns Documents).
+    """
+    os.makedirs(MEDIA_DIR, exist_ok=True)
+    src = os.path.abspath(os.path.expanduser(source))
+    if not os.path.isfile(src):
+        raise SystemExit(f"no such image: {src}")
+    name = os.path.basename(src)
+    dest = os.path.join(MEDIA_DIR, name)
+    if os.path.abspath(src) != os.path.abspath(dest):
+        with open(src, "rb") as fh, open(dest, "wb") as out:
+            out.write(fh.read())
+    return name
+
+
+def resolve_image(stored: str | None) -> str | None:
+    """Stored name -> readable absolute path. Legacy rows hold absolute paths."""
+    if not stored:
+        return None
+    if os.path.isabs(stored):            # pre-media-dir row: migrate it in place
+        try:
+            if not os.path.isfile(stored):
+                return None
+            return os.path.join(MEDIA_DIR, store_image(stored))
+        except (SystemExit, OSError):
+            # The service runs as launchd, which cannot read ~/Documents (TCC):
+            # migrate such a row from the CLI, where the user's own permissions
+            # apply, rather than crashing the request.
+            return None
+    path = os.path.join(MEDIA_DIR, stored)
+    return path if os.path.isfile(path) else None
+
+
+def add_post(conn, day, platform, body, reply_link=None, notes=None, status="draft", image=None) -> int:
     day = normalise_day(day)
     platform = platform.lower()
     if platform not in PLATFORMS:
@@ -85,10 +129,15 @@ def add_post(conn, day, platform, body, reply_link=None, notes=None, status="dra
     if status not in STATUSES:
         status = "draft"
     fp = fingerprint(day, platform, body)
+    if image:
+        image = store_image(image)
     cur = conn.execute(
-        """INSERT OR IGNORE INTO posts (day, platform, status, body, reply_link, notes, fingerprint, created_at)
-           VALUES (?,?,?,?,?,?,?,?)""",
-        (day, platform, status, body.strip(), reply_link, notes, fp, dt.datetime.now().isoformat(timespec="seconds")),
+        """INSERT OR IGNORE INTO posts (day, platform, status, body, image, reply_link, notes, fingerprint, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (
+            day, platform, status, body.strip(), image, reply_link, notes, fp,
+            dt.datetime.now().isoformat(timespec="seconds"),
+        ),
     )
     conn.commit()
     return cur.lastrowid if cur.rowcount else 0
@@ -181,6 +230,9 @@ PAGE = r"""<!DOCTYPE html>
   .post .row{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
   .post .row button{font-size:12.5px;padding:5px 10px}
   .reply{margin-top:8px;font-size:12.5px;color:var(--dim);word-break:break-all}
+  .shot{margin-top:10px;display:flex;gap:12px;align-items:flex-start}
+  .shot img{width:260px;height:auto;border-radius:8px;border:1px solid var(--line);display:block}
+  .shot .side{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--dim)}
   .pill{font-size:11px;padding:2px 8px;border-radius:99px;border:1px solid var(--line);text-transform:uppercase;letter-spacing:.06em}
   .pill.draft{color:var(--warn);border-color:#4a3f16}
   .pill.ready{color:var(--ok);border-color:#1d3d29}
@@ -275,6 +327,18 @@ async function copyText(text) {
   catch { const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); toast("Copied"); }
 }
 
+async function copyImage(id) {
+  // Chrome/Brave can put a PNG on the clipboard for a paste into X, Slack, etc.
+  try {
+    const blob = await (await fetch(`/api/image/${id}`)).blob();
+    await navigator.clipboard.write([new ClipboardItem({"image/png": blob})]);
+    toast("Image copied — paste it into the post");
+  } catch (e) {
+    toast("Clipboard blocked the image; opening it instead");
+    window.open(`/api/image/${id}`, "_blank");
+  }
+}
+
 async function openDay(day) {
   currentDay = day;
   $("#dayTitle").textContent = new Date(day + "T12:00:00").toLocaleDateString(undefined, {weekday:"long", day:"numeric", month:"long", year:"numeric"});
@@ -288,6 +352,7 @@ async function refreshDay() {
   if (!posts.length) body.innerHTML = `<p class="empty">Nothing planned. Write one:</p>` + composer();
   else body.innerHTML = posts.map(postCard).join("") + `<div><p class="empty" style="margin:14px 0 6px">Add another</p>${composer()}</div>`;
   body.querySelectorAll("[data-copy]").forEach(b => b.onclick = () => copyText(posts.find(p=>p.id==+b.dataset.copy).body));
+  body.querySelectorAll("[data-copyimg]").forEach(b => b.onclick = () => copyImage(+b.dataset.copyimg));
   body.querySelectorAll("[data-copyreply]").forEach(b => b.onclick = () => copyText(posts.find(p=>p.id==+b.dataset.copyreply).reply_link));
   body.querySelectorAll("[data-status]").forEach(b => b.onclick = async () => {
     const id = +b.dataset.status, next = b.dataset.next;
@@ -299,12 +364,14 @@ async function refreshDay() {
     const card = b.closest(".post");
     card.innerHTML = `<div class="meta"><span class="pill ${p.status}">${p.status}</span></div>
       <textarea data-ta>${escapeHtml(p.body)}</textarea>
-      <div class="row"><input data-link style="flex:1;min-width:200px" placeholder="reply link" value="${escapeHtml(p.reply_link||"")}">
+      <div class="row"><input data-link style="flex:1;min-width:200px" placeholder="reply link" value="${escapeHtml(p.reply_link||"")}"></div>
+      <div class="row"><input data-img style="flex:1;min-width:200px" placeholder="image to copy in (path, e.g. ~/Documents/appdex_landing/outreach/cards/latest.png)" value="${escapeHtml(p.image||"")}">
       <button class="primary" data-save>Save</button></div>`;
     card.querySelector("[data-save]").onclick = async () => {
       await api(`/api/post/${p.id}`, {method:"PATCH", body: JSON.stringify({
         body: card.querySelector("[data-ta]").value,
         reply_link: card.querySelector("[data-link]").value || null,
+        image: card.querySelector("[data-img]").value.trim() || null,
       })});
       await refreshDay(); await loadMonth(); toast("Saved");
     };
@@ -335,6 +402,18 @@ function postCard(p) {
       ${p.posted_at ? `<span>posted ${p.posted_at.slice(0,16).replace("T"," ")}</span>` : ""}
     </div>
     <pre>${escapeHtml(p.body)}</pre>
+    ${
+      p.image
+        ? `<div class="shot">
+             <img src="/api/image/${p.id}" alt="card for this post">
+             <div class="side">
+               <button class="primary" data-copyimg="${p.id}">Copy image</button>
+               <a href="/api/image/${p.id}" target="_blank" rel="noopener" style="color:var(--dim)">open full size</a>
+               <span>${escapeHtml(p.image.split("/").pop())}</span>
+             </div>
+           </div>`
+        : `<div class="reply">no image attached · <span class="hint">add a path in Edit</span></div>`
+    }
     ${p.reply_link ? `<div class="reply">reply: ${escapeHtml(p.reply_link)}</div>` : ""}
     <div class="row">
       <button class="primary" data-copy="${p.id}">Copy text</button>
@@ -367,7 +446,13 @@ document.addEventListener("keydown", (e) => {
     currentDay = iso(new Date()); $("#dayTitle").textContent = "New post"; refreshDay(); $("#day").showModal();
   }
 });
-renderDow(); loadMonth();
+renderDow(); loadMonth().then(() => {
+  const wanted = new URLSearchParams(location.search).get("day");
+  if (wanted && /^\d{4}-\d{2}-\d{2}$/.test(wanted)) {
+    cursor = new Date(wanted + "T12:00:00");
+    loadMonth().then(() => openDay(wanted));
+  }
+});
 </script>
 </body></html>
 """
@@ -409,6 +494,27 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, page(), "text/html; charset=utf-8")
         if url.path == "/health":
             return self._json({"status": "ok", "db": DB_PATH})
+        m = re.fullmatch(r"/api/image/(\d+)", url.path)
+        if m:
+            conn = connect()
+            row = conn.execute("SELECT image FROM posts WHERE id = ?", (int(m.group(1)),)).fetchone()
+            path = resolve_image(row["image"]) if row else None
+            if not path:
+                return self._json({"error": "no image"}, 404)
+            ctype = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(
+                os.path.splitext(path)[1].lower(), "application/octet-stream"
+            )
+            try:
+                with open(path, "rb") as fh:
+                    data = fh.read()
+            except OSError as exc:
+                return self._json({"error": f"cannot read image: {exc.strerror}"}, 500)
+            self.send_response(200)
+            self.send_header("content-type", ctype)
+            self.send_header("content-length", str(len(data)))
+            self.send_header("cache-control", "no-store")
+            self.end_headers()
+            return self.wfile.write(data)
         if url.path == "/api/posts":
             q = parse_qs(url.query)
             start = q.get("from", ["0000-01-01"])[0]
@@ -445,15 +551,24 @@ class Handler(BaseHTTPRequestHandler):
         post_id = int(m.group(1))
         data = self._body()
         fields, values = [], []
-        for key in ("day", "platform", "status", "body", "reply_link", "notes"):
+        for key in ("day", "platform", "status", "body", "image", "reply_link", "notes"):
             if key in data:
+                value = data[key]
+                if key == "image" and value:
+                    try:
+                        value = store_image(value)
+                    except SystemExit as exc:
+                        return self._json({"error": str(exc)}, 400)
                 fields.append(f"{key} = ?")
-                values.append(data[key])
+                values.append(value)
         if not fields:
             return self._json({"error": "nothing to update"}, 400)
-        if data.get("status") == "posted":
+        if "status" in data:
+            # posted_at records when it went out, so un-posting must clear it
             fields.append("posted_at = ?")
-            values.append(dt.datetime.now().isoformat(timespec="seconds"))
+            values.append(
+                dt.datetime.now().isoformat(timespec="seconds") if data["status"] == "posted" else None
+            )
         conn = connect()
         conn.execute(f"UPDATE posts SET {', '.join(fields)} WHERE id = ?", (*values, post_id))
         conn.commit()
@@ -494,6 +609,11 @@ def main(argv=None):
     a.add_argument("--url", "-u", help="link for the first reply")
     a.add_argument("--notes", "-n")
     a.add_argument("--status", "-s", default="draft", choices=STATUSES)
+    a.add_argument("--image", "-i", help="absolute path to a PNG to attach")
+
+    at = sub.add_parser("attach-image", help="attach an image to the newest post on a day")
+    at.add_argument("--date", "-d", default="today")
+    at.add_argument("--path", "-p", required=True)
 
     i = sub.add_parser("import-md", help="import a folder of .md drafts")
     i.add_argument("directory")
@@ -513,8 +633,28 @@ def main(argv=None):
         return 0
     if args.cmd == "add":
         conn = connect()
-        new_id = add_post(conn, args.date, args.platform, args.text, args.url, args.notes, args.status)
+        new_id = add_post(
+            conn, args.date, args.platform, args.text, args.url, args.notes, args.status, args.image
+        )
         print(f"added #{new_id}" if new_id else "already there (same day, platform and text)")
+        return 0
+    if args.cmd == "attach-image":
+        day = normalise_day(args.date)
+        try:
+            stored = store_image(args.path)
+        except SystemExit as exc:
+            print(exc)
+            return 1
+        conn = connect()
+        row = conn.execute(
+            "SELECT id FROM posts WHERE day = ? ORDER BY id DESC LIMIT 1", (day,)
+        ).fetchone()
+        if not row:
+            print(f"nothing queued on {day} to attach an image to")
+            return 1
+        conn.execute("UPDATE posts SET image = ? WHERE id = ?", (stored, row["id"]))
+        conn.commit()
+        print(f"attached {stored} to post #{row['id']} ({day})")
         return 0
     if args.cmd == "import-md":
         added, skipped = import_markdown(connect(), args.directory)
