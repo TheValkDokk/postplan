@@ -1,0 +1,5 @@
+postplan.db
+postplan.db-journal
+__pycache__/
+*.pyc
+.DS_Store
